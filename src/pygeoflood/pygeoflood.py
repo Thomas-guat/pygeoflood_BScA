@@ -13,6 +13,7 @@ from pathlib import Path
 from rasterio.features import rasterize, shapes
 from rasterio.transform import from_bounds, rowcol
 from rasterio.warp import transform_bounds, reproject, calculate_default_transform, Resampling
+from shapely.geometry import box, shape
 
 
 class pyGeoFlood(object):
@@ -82,6 +83,7 @@ class pyGeoFlood(object):
     fsm_labels_path = t.path_property("fsm_labels_path")
     fsm_flowdir_path = t.path_property("fsm_flowdir_path")
     coastal_inundation_path = t.path_property("coastal_inundation_path")
+    custom_roughness_path = t.path_property("custom_roughness_path")
 
 
 
@@ -178,6 +180,7 @@ class pyGeoFlood(object):
         self.fsm_labels_path = f"{default_prefix}_fsm_labels.npy"
         self.fsm_flowdir_path = f"{default_prefix}_fsm_flowdir.npy"
         self.coastal_inundation_path = f"{default_prefix}_coastal_inundation.tif"
+        self.custom_roughness_path = None
 
 
 
@@ -244,6 +247,68 @@ class pyGeoFlood(object):
         print(f"pyGeoFlood instance created from {file_path}")
         print("Note: config attribute must be set separately.")
         return loaded_pgf
+
+    @t.time_it
+    @t.use_config_defaults
+    def clip_to_dem(
+        self, flowline_path: str, 
+        output_path: str = None, 
+        buffer_pixels: int = 2
+        ) -> str:
+        """
+        Schneidet ein Flowline-Shapefile auf den Extent des DEM zu.
+        Verkleinert die Bbox um buffer_pixels nach innen, damit Endpunkte
+        nicht auf dem Rasterrand liegen (verhindert ValueError in extract_channel_network).
+
+        Parameters
+        ----------
+        flowline_path : str
+            Pfad zum originalen Flowline-Shapefile (.shp)
+        output_path : str, optional
+            Pfad für das geclippte Shapefile. Falls None, wird '_clipped' angehängt.
+        buffer_pixels : int, optional
+            Anzahl Pixel um die die Bbox nach innen verkleinert wird (default: 2)
+
+        Returns
+        -------
+        str
+            Pfad zum geclippten Shapefile
+        """
+
+
+        # Output-Pfad bestimmen
+        if output_path is None:
+            p = Path(flowline_path)
+            output_path = str(p.parent / (p.stem + "_clipped.shp"))
+
+        # DEM-Extent und Auflösung auslesen
+        with rio.open(self.dem_path) as tif:
+            tif_bounds = tif.bounds
+            tif_crs = tif.crs
+            res = tif.res[0]
+
+        # Bbox um buffer_pixels Pixel nach innen verkleinern
+        bbox = box(
+            tif_bounds.left   + buffer_pixels * res,
+            tif_bounds.bottom + buffer_pixels * res,
+            tif_bounds.right  - buffer_pixels * res,
+            tif_bounds.top    - buffer_pixels * res,
+        )
+        bbox_gdf = gpd.GeoDataFrame({"geometry": [bbox]}, crs=tif_crs)
+
+        # Shapefile laden, CRS angleichen, clippen
+        shp = gpd.read_file(flowline_path)
+        if shp.crs != bbox_gdf.crs:
+            shp = shp.to_crs(bbox_gdf.crs)
+
+        shp_clipped = gpd.clip(shp, bbox_gdf)
+        shp_clipped.to_file(output_path)
+
+        print(f"Flowline geclippt: {len(shp)} → {len(shp_clipped)} Features")
+        print(f"Gespeichert: {output_path}")
+
+        return output_path
+    
 
     @t.time_it
     @t.use_config_defaults
@@ -762,6 +827,72 @@ class pyGeoFlood(object):
         )
 
         print(f"Basins raster written to {output_basins_path}")
+
+    @t.time_it
+    @t.use_config_defaults
+    def export_catchment_to_shp(
+        self, 
+        output_path: str = None
+        ) -> str:
+        """
+        Exportiert das grösste Basin aus dem Basins-Raster (nach delineate_basins())
+        als Catchment-Shapefile.
+
+        Parameters
+        ----------
+        output_path : str, optional
+            Pfad für das Catchment-Shapefile. Falls None, wird neben dem DEM gespeichert.
+
+        Returns
+        -------
+        str
+            Pfad zum gespeicherten Catchment-Shapefile
+        """
+
+
+        if output_path is None:
+            p = Path(self.dem_path)
+            output_path = str(p.parent / (p.stem + "_catchment.shp"))
+
+        with rio.open(self.basins_path) as src:
+            data = src.read(1)
+            transform = src.transform
+            crs = src.crs
+            nodata = src.nodata
+
+        # Debug-Ausgabe
+        print(f"Datentyp: {data.dtype}")
+        print(f"NoData-Wert: {nodata}")
+        print(f"Eindeutige Werte (max 10): {np.unique(data)[:10]}")
+        print(f"Anzahl gültiger Pixel: {np.sum(data != nodata) if nodata is not None else np.sum(data > 0)}")
+
+        # Mask je nach NoData-Situation
+        if nodata is not None:
+            mask = (data != nodata).astype(np.uint8)
+        else:
+            mask = (data > 0).astype(np.uint8)  # <-- falls kein NoData definiert
+
+        # Datentyp muss int32 sein für shapes()
+        data = data.astype(np.int32)
+
+        polygons = []
+        for geom, val in shapes(data, mask=mask, transform=transform):
+            polygons.append({"geometry": shape(geom), "GRIDCODE": int(val)})
+
+        print(f"Anzahl Polygone gefunden: {len(polygons)}")
+
+        if len(polygons) == 0:
+            raise ValueError("Keine Polygone gefunden — prüfe das Basins-Raster!")
+
+        gdf = gpd.GeoDataFrame(polygons, geometry="geometry", crs=crs)
+        gdf["area"] = gdf.geometry.area
+        catchment = gdf.loc[[gdf["area"].idxmax()]]
+        catchment.to_file(output_path)
+
+        print(f"Catchment erstellt: {catchment['area'].values[0]/1e6:.2f} km²")
+        print(f"Gespeichert: {output_path}")
+
+        return output_path
 
     @t.time_it
     @t.use_config_defaults
@@ -2038,6 +2169,9 @@ class pyGeoFlood(object):
             6            | 0.010
             7            | 0.025
         """
+        if custom_roughness_path is None:
+            custom_roughness_path = self.custom_roughness_path
+            
         if custom_dem is None:
             dem = self.dem_path
         else:
@@ -2088,6 +2222,10 @@ class pyGeoFlood(object):
         )
 
         nwm_catchments = gpd.read_file(catchments)
+        #print(nwm_catchments.crs)
+        #if nwm_catchments.crs is None:
+        #    nwm_catchments = nwm_catchments.set_crs(epsg=4326) 
+        #print(nwm_catchments.crs)    
         nwm_catchments = nwm_catchments.to_crs(segmented_channel_network.crs)
 
         with rio.open(dem) as ds:
@@ -2124,16 +2262,22 @@ class pyGeoFlood(object):
         # default stage heights: 0, 0.1, 0.2, ..., 20
         heights = np.arange(0, max_stage + incr_stage, incr_stage)
         cell_area = abs(profile["transform"].a * profile["transform"].e)
+        # --- FIX ANFANG ---
+        # Wir stellen sicher, dass COMID existiert und identisch mit HYDROID ist,
+        # bevor es in die catchhydrogeo Funktion geht.
+        river_attributes["COMID"] = river_attributes["HYDROID"]
+        # --- FIX ENDE ---
         # add channel geometry attributes to synthetic rating curves
         src_df = t.catchhydrogeo(
             hand,
             segment_catchments,
-            river_attributes[["HYDROID"]].values,
+            river_attributes["HYDROID"].values,
             unfilt_slope,
             heights,
             cell_area,
             river_attributes,
             custom_roughness_path,
+            segmented_channel_network, 
         )
 
         # self.src_path = t.get_file_path(
@@ -2299,8 +2443,8 @@ class pyGeoFlood(object):
         df = pd.read_csv(flood_stage)
         df = df.sort_values(by="HYDROID")
         # inundated = t.get_inun(hand, seg_catch, df)
-        hydroids = df["HYDROID"].to_numpy()
-        stage_m = df["Stage_m"].to_numpy()
+        hydroids = df["HYDROID"].to_numpy().astype(np.float32)
+        stage_m = df["Stage_m"].to_numpy().astype(np.float32)
         inundated = t.jit_inun(hand, seg_catch, hydroids, stage_m)
 
         # set nan values to 0
@@ -2333,7 +2477,7 @@ class pyGeoFlood(object):
     custom_dem: str | PathLike = None,
     overwrite_dephier: bool = False,
     custom_path: str | PathLike = None
-    ):
+    ):  
         """
         Runs Fill-Spill-Merge function from RichDEM to simulate pluvial flooding. 
 
@@ -2697,6 +2841,8 @@ class pyGeoFlood(object):
         self.calculate_d8_flow_direction()
         self.find_outlets()
         self.delineate_basins()
+        if self.catchment_path is None or not Path(self.catchment_path).is_file():
+            self.catchment_path = self.export_catchment_to_shp()
         self.define_skeleton()
         # self.calculate_geodesic_distance()
         # self.identify_channel_heads()

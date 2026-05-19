@@ -38,6 +38,23 @@ warnings.filterwarnings(
     category=RuntimeWarning,
 )
 
+ROUGHNESS_MAP = {
+    "Fels":                 0.035,
+    "Fels locker":          0.040,
+    "Felsbloecke":          0.050,
+    "Felsbloecke locker":   0.050,
+    "Fliessgewaesser":      0.030,
+    "Gebueschwald":         0.060,
+    "Lockergestein":        0.040,
+    "Lockergestein locker": 0.040,
+    "Gletscher":            0.010,
+    "Stehende Gewaesser":   0.030,
+    "Feuchtgebiet":         0.075,
+    "Wald":                 0.100,
+    "Wald offen":           0.080,
+    "Gehoelzflaeche":       0.040,
+    "Schneefeld Toteis":    0.010,
+}
 
 def wbt_callback(value):
     if not "%" in value:
@@ -1099,8 +1116,8 @@ def jit_channel_heads(
 def get_endpoints(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     
     # if all geometries are multilinestrings, explode to access coords
-    if all(gdf.geometry.geom_type == "MultiLineString"):
-        gdf = gdf.explode()
+    if any(gdf.geometry.geom_type == "MultiLineString"):
+        gdf = gdf.explode(index_parts=False).reset_index(drop=True)
 
     # Extract start and end points directly into the GeoDataFrame
     gdf["START_X"] = gdf.geometry.apply(lambda geom: geom.coords[0][0])
@@ -1445,6 +1462,116 @@ def split_network(
 
     return all_segments
 
+#def segment_el_perc_dist(dem_path, geometry, percentage, nodata_threshold=-9000):
+    """
+    Return the elevation at a given percentage distance along a line.
+    Falls der Punkt NoData ist, wird nach dem nächsten gültigen Pixel
+    entlang des Segments gesucht (±5% Schritte, max. 20 Versuche).
+ 
+    Parameters
+    ----------
+    dem_path : str
+        Pfad zum DEM.
+    geometry : shapely.geometry.LineString
+        Liniensegment.
+    percentage : float
+        Position entlang der Linie (0.0–1.0).
+    nodata_threshold : float
+        Werte unterhalb dieses Schwellenwerts gelten als NoData.
+        Default: -9000 (fängt -9999 sowie leicht abweichende Werte ab).
+ 
+    Returns
+    -------
+    float
+        Höhe in Metern.
+    """
+    step = 0.05  # Suchschrittweite in Prozent der Segmentlänge
+ 
+    with rio.open(dem_path) as ds:
+        nodata = ds.nodata if ds.nodata is not None else -9999
+ 
+        # Versuche Punkt bei gewünschter Position
+        for offset in [0] + [s * step for s in range(1, 20) for s in [s, -s]]:
+            pct = percentage + offset
+            if pct < 0.0 or pct > 1.0:
+                continue
+            point = geometry.interpolate(pct, normalized=True)
+            z = list(ds.sample([(point.x, point.y)]))[0][0]
+            if z > nodata_threshold:
+                if offset != 0:
+                    print(
+                        f"  segment_el_perc_dist: NoData bei {percentage*100:.0f}%, "
+                        f"gültiger Wert bei {pct*100:.0f}% gefunden ({z:.2f} m)"
+                    )
+                return float(z)
+ 
+    # Letzter Ausweg: Mittelwert aller gültigen Punkte entlang des Segments
+    print(
+        f"  segment_el_perc_dist: Warnung – kein gültiger DEM-Wert nahe "
+        f"{percentage*100:.0f}% gefunden. Verwende Segmentmittelwert."
+    )
+    with rio.open(dem_path) as ds:
+        n_samples = max(10, int(geometry.length))  # ~1 Punkt pro Meter
+        percentages = np.linspace(0.0, 1.0, n_samples)
+        points = [geometry.interpolate(p, normalized=True) for p in percentages]
+        coords = [(pt.x, pt.y) for pt in points]
+        values = np.array([v[0] for v in ds.sample(coords)], dtype=float)
+        valid = values[values > nodata_threshold]
+        if len(valid) == 0:
+            raise ValueError(
+                f"Kein einziger gültiger DEM-Wert auf diesem Segment! "
+                f"Bitte DEM prüfen."
+            )
+        return float(np.mean(valid))
+ 
+ 
+#def slope_10_85(dem_path, geometry, nodata_threshold=-9000):
+    """
+    Calculate the slope between the points at 10% and 85% along
+    the length of a line. Robust gegen NoData-Pixel im DEM.
+ 
+    Falls an einer der beiden Positionen kein gültiger Wert gefunden
+    wird, sucht segment_el_perc_dist automatisch in der Nähe.
+ 
+    Parameters
+    ----------
+    dem_path : str
+        Pfad zum DEM.
+    geometry : shapely.geometry.LineString
+        Liniensegment.
+    nodata_threshold : float
+        Werte unterhalb dieses Schwellenwerts gelten als NoData.
+ 
+    Returns
+    -------
+    float
+        Hangneigung (positiv = bergab in Fliessrichtung).
+    """
+    run = 0.75 * geometry.length
+    assert run > 0, "Segment length must be greater than 0"
+ 
+    h_85 = segment_el_perc_dist(dem_path, geometry, 0.85, nodata_threshold)
+    h_10 = segment_el_perc_dist(dem_path, geometry, 0.10, nodata_threshold)
+ 
+    rise = h_85 - h_10
+    slope = -1.0 * rise / run
+ 
+    # Sanity-Check: Slope sollte zwischen 0 und ~2 liegen (200% Neigung ist extrem)
+    if abs(slope) > 2.0:
+        print(
+            f"  slope_10_85: Warnung – unrealistischer Slope {slope:.4f} "
+            f"(h_10={h_10:.2f}, h_85={h_85:.2f}, run={run:.2f}). "
+            f"Verwende Fallback: Mittelwert über ganzes Segment."
+        )
+        # Fallback: Slope vom Segment-Anfang zum Segment-Ende
+        h_start = segment_el_perc_dist(dem_path, geometry, 0.05, nodata_threshold)
+        h_end   = segment_el_perc_dist(dem_path, geometry, 0.95, nodata_threshold)
+        run_full = 0.90 * geometry.length
+        slope = -1.0 * (h_end - h_start) / run_full
+        print(f"  Fallback Slope: {slope:.6f}")
+ 
+    return slope
+
 
 def segment_el_perc_dist(dem_path, geometry, percentage):
     """
@@ -1532,7 +1659,7 @@ def get_river_attributes(
     ra = river_attributes_pre.copy()
     for _, row in segments.iterrows():
         slope = slope_10_85(dem_path, row.geometry)
-        if slope < min_slope:
+        if abs(slope) < min_slope:
             print(f"segment HYDROID {row['HYDROID']} has a slope of {slope}")
             print(f"manually setting slope to {min_slope}")
             slope = min_slope
@@ -1545,7 +1672,7 @@ def get_river_attributes(
     # set float64 datatypes to float32
     ra = df_float64_to_float32(ra)
     # get NWM COMID (catchment ID) corresponding to each HYDROID (segment)
-    segments.geometry = segments.centroid
+    """segments.geometry = segments.centroid
     # join COMID to HYDROID if HYDROID centroid is within COMID
     joined_comid = gpd.sjoin(
         segments,
@@ -1553,16 +1680,21 @@ def get_river_attributes(
         how="left",
         predicate="within",
     )
+    if "FEATUREID" not in joined_comid.columns:
+        joined_comid = joined_comid.rename(columns={"GRIDCODE": "FEATUREID"})
     joined_comid = joined_comid[["HYDROID", "FEATUREID"]]
     joined_comid = joined_comid.rename(columns={"FEATUREID": "COMID"})
+
+    # Fix: Falls COMID leer, HYDROID als COMID verwenden
+    joined_comid["COMID"] = joined_comid["COMID"].fillna(joined_comid["HYDROID"])
     # join COMID to river attributes
     ra = pd.merge(
         ra,
         joined_comid,
         on="HYDROID",
         how="left",
-    )
-
+    )"""
+    ra["COMID"] = ra["HYDROID"]
     return ra
 
 
@@ -1599,6 +1731,105 @@ def process_cells(
                     Volume[h_idx, hydroid_index] += incVolume
     return CellCount, SurfaceArea, BedArea, Volume
 
+"""def get_roughness_from_landcover(
+    segments: gpd.GeoDataFrame,
+    landcover_path: str | PathLike,
+    roughness_map: dict,
+) -> pd.DataFrame:
+    
+    Weist jedem Segment eine Roughness zu basierend auf
+    räumlichem Join mit Bodenbedeckungs-Shapefile.
+    Bei mehreren Klassen pro Segment wird die grösste Roughness genommen.
+    
+    landcover = gpd.read_file(landcover_path)
+    
+    # CRS angleichen
+    if landcover.crs != segments.crs:
+        landcover = landcover.to_crs(segments.crs)
+    
+    # Roughness-Spalte hinzufügen
+    landcover["Roughness"] = landcover["OBJEKTART"].map(roughness_map)
+    
+    # Spatial Join: Segment-Centroid mit Bodenbedeckungspolygon
+    segments_copy = segments.copy()
+    segments_copy.geometry = segments_copy.centroid
+    
+    joined = gpd.sjoin(
+        segments_copy[["HYDROID", "geometry"]],
+        landcover[["OBJEKTART", "Roughness", "geometry"]],
+        how="left",
+        predicate="within",
+    )
+    
+    # Bei mehreren Treffern: grösste Roughness nehmen
+    roughness_per_segment = (
+        joined.groupby("HYDROID")["Roughness"]
+        .max()
+        .reset_index()
+    )
+    
+    # Fallback: falls kein Treffer -> Standardwert
+    roughness_per_segment["Roughness"] = (
+        roughness_per_segment["Roughness"].fillna(0.040)
+    )
+    
+    return roughness_per_segment"""
+
+def get_roughness_from_landcover(
+    segments: gpd.GeoDataFrame,
+    landcover_path: str | PathLike,
+    roughness_map: dict,
+) -> pd.DataFrame:
+    """
+    Weist jedem Segment eine Roughness zu basierend auf
+    flächengewichtetem Mittelwert der Bodenbedeckungsklassen.
+    """
+    landcover = gpd.read_file(landcover_path)
+    
+    # CRS angleichen
+    if landcover.crs != segments.crs:
+        landcover = landcover.to_crs(segments.crs)
+    
+    print(f"Segments CRS: {segments.crs}")
+    print(f"Landcover CRS: {landcover.crs}")
+    print(f"Segments Anzahl: {len(segments)}")
+    print(f"Landcover Anzahl: {len(landcover)}")
+    print(f"Segments BBox: {segments.total_bounds}")
+    print(f"Landcover BBox: {landcover.total_bounds}")
+    print(f"OBJEKTART unique: {landcover['OBJEKTART'].unique()}")
+
+    # Roughness-Spalte hinzufügen
+    landcover["Roughness"] = landcover["OBJEKTART"].map(roughness_map).fillna(0.040)
+
+    # Overlay: Schnittflächen zwischen Segmenten und Bodenbedeckung
+    segments_copy = segments[["HYDROID", "geometry"]].copy()
+    overlay = gpd.overlay(segments_copy, landcover[["Roughness", "geometry"]], how="intersection")
+    print(f"Overlay Anzahl Zeilen: {len(overlay)}")
+    print(overlay.head())
+
+    # Fläche jedes Schnittpolygons berechnen
+    overlay["area"] = overlay.geometry.area
+
+    # Flächengewichteter Mittelwert pro Segment
+    def weighted_mean(group):
+        total_area = group["area"].sum()
+        if total_area == 0:
+            return 0.040
+        return (group["Roughness"] * group["area"]).sum() / total_area
+
+    roughness_per_segment = (
+        overlay.groupby("HYDROID")
+        .apply(weighted_mean)
+        .reset_index()
+    )
+    roughness_per_segment.columns = ["HYDROID", "Roughness"]
+
+    # Fallback: Segmente ohne Bodenbedeckungstreffer
+    all_hydroids = pd.DataFrame({"HYDROID": segments["HYDROID"].values})
+    roughness_per_segment = pd.merge(all_hydroids, roughness_per_segment, on="HYDROID", how="left")
+    roughness_per_segment["Roughness"] = roughness_per_segment["Roughness"].fillna(0.040)
+
+    return roughness_per_segment
 
 def catchhydrogeo(
     hand,
@@ -1609,9 +1840,10 @@ def catchhydrogeo(
     cell_area,
     ra,
     custom_roughness_path,
+    segments_gdf=None,
 ):
 
-    hid_dict = {int(item[0]): idx for idx, item in enumerate(hydroids)}
+    hid_dict = {int(item): idx for idx, item in enumerate(hydroids)}
     hid_dict_array = np.array(list(hid_dict.items()), dtype=np.int32)
     CellCount, SurfaceArea, BedArea, Volume = process_cells(
         hand,
@@ -1644,12 +1876,39 @@ def catchhydrogeo(
     # join river attributes on HYDROID
     src_df = pd.merge(src_df, ra, on="HYDROID", how="left")
     # join Manning's roughness on COMID
+    #if custom_roughness_path is not None:
+    #    roughness = pd.read_csv(custom_roughness_path)
+    #else:
+    #    #with resources.path("pygeoflood.data", "COMID_Roughness.csv") as f:
+    #     #   roughness = pd.read_csv(f)
+    #    data_path= Path(__file__).parent / "data" / "COMID_Roughness.csv"
+    #    roughness = pd.read_csv(data_path)  
     if custom_roughness_path is not None:
-        roughness = pd.read_csv(custom_roughness_path)
+        # prüfen ob es ein Shapefile/GeoPackage ist (spatial) oder CSV (COMID-basiert)
+        suffix = Path(custom_roughness_path).suffix.lower()
+        
+        if suffix in [".shp", ".gpkg"]:
+            # spatial join mit Bodenbedeckungs-Shapefile
+            roughness = get_roughness_from_landcover(
+                segments=segments_gdf,
+                landcover_path=custom_roughness_path,
+                roughness_map=ROUGHNESS_MAP,
+            )
+            src_df = pd.merge(src_df, roughness, on="HYDROID", how="left")
+        
+        else:
+            # alte CSV-Methode (COMID-basiert, für USA)
+            roughness = pd.read_csv(custom_roughness_path)
+            src_df = pd.merge(src_df, roughness, on="COMID", how="left")
+        
+        # Fallback falls nach dem Merge noch NaN-Werte vorhanden
+        src_df["Roughness"] = src_df["Roughness"].fillna(0.040)
+
     else:
-        with resources.path("pygeoflood.data", "COMID_Roughness.csv") as f:
-            roughness = pd.read_csv(f)
-    src_df = pd.merge(src_df, roughness, on="COMID", how="left")
+        # kein Pfad angegeben -> konstante Roughness
+        src_df["Roughness"] = 0.040
+          
+    #src_df = pd.merge(src_df, roughness, on="COMID", how="left")
     src_df["TopWidth_m"] = src_df["SurfaceArea_m2"] / src_df["Length_km"] / 1e3
     src_df["WettedPerimeter_m"] = (
         src_df["BedArea_m2"] / src_df["Length_km"] / 1e3
@@ -1679,19 +1938,19 @@ def catchhydrogeo(
 
 
 def get_flood_stage(src, streamflow_forecast_path, custom_Q):
-    comids = src["COMID"].unique()
+    comids = src["HYDROID"].unique()
     # open forecast table with xarray or pandas
     if custom_Q is None:
         if streamflow_forecast_path.suffix in [".nc", ".comp"]:
             with xr.open_dataset(streamflow_forecast_path) as ds:
                 reqd_cols_provided = "streamflow" in ds.variables and (
-                    "COMID" in ds.variables
+                    "HYDROID" in ds.variables
                     or "feature_id" in ds.variables
                     or "station_id" in ds.variables
                 )
                 if reqd_cols_provided:
-                    if "COMID" in ds.variables:
-                        comid = "COMID"
+                    if "HYDROID" in ds.variables:
+                        comid = "HYDROID"
                     elif "feature_id" in ds.variables:
                         comid = "feature_id"
                     elif "station_id" in ds.variables:
@@ -1700,24 +1959,24 @@ def get_flood_stage(src, streamflow_forecast_path, custom_Q):
                         comid = None
                     df = ds.streamflow[ds[comid].isin(comids)].to_dataframe()
                     # keep only Discharge_cms and COMID columns
-                    df["COMID"] = df.index
+                    df["HYDROID"] = df.index
                     df = df.reset_index(drop=True)
                     df = df.rename(columns={"streamflow": "Discharge_cms"})
-                    df = df[["COMID", "Discharge_cms"]]
+                    df = df[["HYDROID", "Discharge_cms"]]
                 else:
                     raise ValueError(
-                        "NetCDF file must have variables named streamflow and COMID (or feature_id or station_id)"
+                        "NetCDF file must have variables named streamflow and HYDROID (or feature_id or station_id)"
                     )
         elif streamflow_forecast_path.suffix == ".csv":
             df = pd.read_csv(streamflow_forecast_path)
             reqd_cols_provided = "streamflow" in df.columns and (
-                "COMID" in df.columns
+                "HYDROID" in df.columns
                 or "feature_id" in df.columns
                 or "station_id" in df.columns
             )
             if reqd_cols_provided:
-                if "COMID" in df.columns:
-                    comid = "COMID"
+                if "HYDROID" in df.columns:
+                    comid = "HYDROID"
                 elif "feature_id" in df.columns:
                     comid = "feature_id"
                 elif "station_id" in df.columns:
@@ -1725,15 +1984,15 @@ def get_flood_stage(src, streamflow_forecast_path, custom_Q):
                 else:
                     comid = None
                 # filter forecast table to only COMIDS of interest
-                df = df[df[comid].isin(src["COMID"].unique())]
+                df = df[df[comid].isin(src["HYDROID"].unique())]
                 # keep only streamflow and COMID columns
                 df = df.rename(
-                    columns={comid: "COMID", "streamflow": "Discharge_cms"}
+                    columns={comid: "HYDROID", "streamflow": "Discharge_cms"}
                 )
-                df = df[["COMID", "Discharge_cms"]]
+                df = df[["HYDROID", "Discharge_cms"]]
             else:
                 raise ValueError(
-                    "CSV file must have streamflow and COMID (or feature_id or station_id) column headers"
+                    "CSV file must have streamflow and HYDROID (or feature_id or station_id) column headers"
                 )
     data = []
     for comid in comids:
@@ -1741,23 +2000,23 @@ def get_flood_stage(src, streamflow_forecast_path, custom_Q):
         if custom_Q is not None:
             q = custom_Q
         else:
-            df_comid = df[df["COMID"] == comid]
+            df_comid = df[df["HYDROID"] == comid]
             if df_comid.empty:
                 continue
             else:
                 q = df_comid["Discharge_cms"].values[0]
         # get hydroids associated with comid
-        hydroids = src.loc[src["COMID"] == comid]["HYDROID"].unique()
+        hydroids = src.loc[src["HYDROID"] == comid]["HYDROID"].unique()
         for hydroid in hydroids:
             q_lookup = src.loc[src["HYDROID"] == hydroid]["Discharge_cms"]
             h_lookup = src.loc[src["HYDROID"] == hydroid]["Stage_m"]
             # if q is less than q_lookup[0] h = 0
             # if q is greater than q_lookup[-1] h = -32768 (nodata)
-            h = np.interp(q, q_lookup, h_lookup, left=0, right=-32768)
+            h = np.interp(q, q_lookup, h_lookup, left=0, right=float(h_lookup.values[-1]))
             data.append(
                 {
                     "HYDROID": hydroid,
-                    "COMID": comid,
+                    "HYDROID": comid,
                     "Discharge_cms": q,
                     "Stage_m": h,
                 }
